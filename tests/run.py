@@ -67,6 +67,10 @@ def main() -> int:
                 ("waiting out AI rate limits", ["tests/test_retry.py"]),
                 ("knowing which game a stream is", ["tests/test_games.py"]),
                 ("finding the facecam in a gaming stream", ["tests/test_facecam.py"]),
+                ("facecams on busy game footage", ["tests/test_facecam_positions.py"]),
+                ("Twitch video ranges", ["tests/test_hls_section.py"]),
+                ("skipping ads in Twitch recordings", ["tests/test_adskip.py"]),
+                ("captioned PiP export and clip timing", ["tests/test_render_upgrades.py"]),
                 ("recording time: the buffer knows where each piece sits", ["tests/test_live_times.py"]),
                 ("fresh installs: ffmpeg, the speech model, AI errors", ["tests/test_tools.py"]),
                 ("the storage folder: full drive, open, move", ["tests/test_storage.py"]),
@@ -74,7 +78,9 @@ def main() -> int:
                 ("long logs, the machine monitor, failed recordings, admin day totals", ["tests/test_robustness.py"]),
                 ("speech models for other languages: Arabic, downloads, the second machine", ["tests/test_speech.py"]),
                 ("post text: write again with AI, edit, post without re-making", ["tests/test_post_text.py"]),
-                ("live recording stops and empty stream URLs", ["tests/test_live.py"])]
+                ("live recording stops and empty stream URLs", ["tests/test_live.py"]),
+                ("recording recovery, buffered review and creator crops", ["tests/test_live_upgrades.py"]),
+                ("inference proxy tool restrictions and deadlines", ["tests/test_proxy.py"])]
         for name, args in runs:
             print(f"\n=== {name} ===", flush=True)
             r = subprocess.run([sys.executable, *args], cwd=ROOT, env=env, capture_output=True, text=True, encoding="utf-8", errors="replace")

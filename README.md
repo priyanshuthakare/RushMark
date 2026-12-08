@@ -11,7 +11,8 @@ After starting the server, [open the studio](http://127.0.0.1:8765/app) or [watc
 - **Clips from any video.** Transcribes the audio, asks an AI which moments would hold a stranger's attention, and
   renders each one with captions in one of three styles.
 - **Live clipping.** Records a stream into a rolling buffer and clips as it happens, using loudness, chat activity
-  and the transcript.
+  and the transcript. Twitch ads are skipped when the playlist identifies them, and an interrupted recording can
+  resume the same broadcast after a restart.
 - **Workspaces per creator.** Channels, clip settings, posting rules and an activity log for each creator you clip.
 - **Posting.** Connect YouTube, Instagram and TikTok in one click, then queue or auto-post finished clips, with
   spacing and daily caps (see [DEPLOY.md](DEPLOY.md#connecting-youtube-instagram-and-tiktok) for the one-time setup).
@@ -78,6 +79,17 @@ PEAKCUT_AI_KEY=your-key-here
 - You pay the AI service directly for what you use. The **AI usage** page in the app shows how many requests and
   tokens each video took.
 - Speech to text does not use the AI service. It runs on your own machine, so audio never leaves it.
+
+### Buffered quality review
+
+In a creator's setup, turn on **Review batches before clipping** to review 10 to 15 minutes of a live stream at a
+time. The AI sees sampled frames and the transcript, then takes a second look at the best moment before making a
+clip. This mode is off by default. It requires a vision model and sends frames to the selected AI service.
+The manual clip buttons are available in both modes.
+
+If you use the optional local proxy at `http://127.0.0.1:8766/v1`, configure `PEAKCUT_PROXY_AI_URL` and
+`PEAKCUT_PROXY_AI_MODEL` for general completions and vision. The proxy calls the configured inference service
+with a 60-second deadline. The `antigravity-scout` model ID remains available for existing client settings.
 
 ### Videos in Arabic
 

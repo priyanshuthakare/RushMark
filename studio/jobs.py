@@ -116,6 +116,16 @@ DEFAULTS = {"max_clips": 6, "min_len": 15, "max_len": 60, "style": "bounce", "la
 LIMITS = {"max_clips": (1, 20), "min_len": (5, 120), "max_len": (10, 180), "quality": (360, 1080)}
 
 
+def _finite_number(value, message):
+    try:
+        number = float(value)
+    except (TypeError, ValueError, OverflowError):
+        raise ValueError(message) from None
+    if not math.isfinite(number):
+        raise ValueError(message)
+    return number
+
+
 def clean_options(options) -> dict:
     """Only known settings, each inside its allowed range. Raises ValueError on nonsense."""
     out = {}
@@ -132,7 +142,7 @@ def clean_options(options) -> dict:
             continue
         if k in LIMITS:
             lo, hi = LIMITS[k]
-            v = max(lo, min(hi, int(float(v))))
+            v = max(lo, min(hi, int(_finite_number(v, "That setting isn't a number."))))
         elif k == "style":
             v = v if v in render.STYLES else DEFAULTS["style"]
         elif k == "layout":
@@ -156,8 +166,8 @@ def clean_options(options) -> dict:
             else:
                 v = None
         else:                                    # range_start, range_end: seconds into the video
-            v = float(v)
-            if not math.isfinite(v) or v < 0:
+            v = _finite_number(v, "That part of the video isn't valid.")
+            if v < 0:
                 raise ValueError("That part of the video isn't valid.")
         out[k] = v
     if any(k in options for k in ("facecam_x", "facecam_y", "facecam_w", "facecam_h")):
@@ -179,7 +189,7 @@ def job_dir(jid) -> Path:
     return Path(_jobs[jid]["dir"])
 
 
-HIDDEN = ("dir", "user", "source_path", "recover")
+HIDDEN = ("dir", "user", "source_path", "recover", "live_state", "was_live", "stream_id")
 
 
 def public(job) -> dict:
@@ -268,14 +278,14 @@ def _load_file(f: Path, uid: str):
         # Picked up again as soon as the server is back (jobs.start), from the last finished part of the transcript.
         job.update(status="queued", stage="Picking up where it stopped", error=None, resume=True)
     if job.get("status") == "live":
-        job.update(status="done", stage="Recording paused by a server update", was_live=True)
+        job.update(status="done", stage="Recording paused by a server update", was_live=f.stat().st_mtime)
     buffered = job.get("kind") == "live" and any((f.parent / "buffer").glob("*.ts"))
     for c in job.get("clips", []):
         c.setdefault("captions", job["options"]["captions"])
         if c.get("src"):
             c["src"] = _remap(c["src"], f.parent / "clips")
         if c.get("status") in ("rendering", "queued"):
-            if buffered and not c.get("src"):
+            if job.get("kind") == "live" and (buffered or (c.get("src") and Path(c["src"]).is_file())):
                 c["status"] = "queued"  # the stream is still on disk: live.recover() finishes these
                 job["recover"] = True
             elif job.get("resume"):
@@ -405,7 +415,7 @@ def request_render(jid, cid, changes: dict):
         new.update(clean_options({"captions": changes["captions"]}))
     for k in ("start", "end"):
         if k in changes:
-            new[k] = round(float(changes[k]), 2)
+            new[k] = round(_finite_number(changes[k], "Those times aren't valid."), 2)
     if "src_offset" in clip:  # live clip: can only move inside the saved piece of stream
         new["start"] = max(new["start"], clip["src_offset"])
         new["end"] = min(new["end"], clip["src_end"])
@@ -513,13 +523,15 @@ def render_one(job, clip, words):
     clip["status"] = "rendering"
     save(job)
     try:
+        render.clip_times(clip["start"], clip["end"])
         if not clip.get("src") and not job.get("source_path"):
             _piece_again(job, clip)
         off = clip.get("src_offset", 0.0)
         src = Path(clip["src"]) if clip.get("src") else Path(job["source_path"])
-        if not clip.get("src"):
-            clip["end"] = min(clip["end"], job["duration"])
-        local = dict(clip, start=clip["start"] - off, end=clip["end"] - off, hook=roman.to_roman(clip.get("hook") or ""))
+        end = clip["end"] if clip.get("src") or not job.get("duration") else min(clip["end"], job["duration"])
+        local_start, local_end = render.clip_times(clip["start"] - off, end - off)
+        clip["end"] = end
+        local = dict(clip, start=local_start, end=local_end, hook=roman.to_roman(clip.get("hook") or ""))
         near = _caption_words(job, clip, words, off) if clip.get("captions", True) else []
         out = render.render_clip(src, d / "clips", clip["id"], local, near, job["width"], job["height"])
         clip.update(out, status="done", version=clip.get("version", 0) + 1, error=None)
@@ -635,8 +647,7 @@ def _piece_again(job, clip):
         meta = media.probe(piece)
     except Exception as e:  # noqa: BLE001
         raise RuntimeError(f"Could not fetch this part of the video: {safe.friendly(e, 250)}") from e
-    clip.update(src=str(piece), src_offset=round(want, 2), src_end=round(want + meta["duration"], 2))
-    clip["end"] = min(clip["end"], clip["src_end"])
+    _set_clip_source(clip, piece, want, meta["duration"])
     job.setdefault("width", meta["width"])
     job.setdefault("height", meta["height"])
 
@@ -650,17 +661,28 @@ def _fetch_piece(job, clip, full_audio):
         piece = media.download_section(job["source"]["url"], d / "clips", f"{clip['id']}.src", want,
                                        min(job["duration"], clip["end"] + PAD), int(o["quality"]))
         wav = d / "clips" / f"{clip['id']}.wav"
-        media.extract_audio(piece, wav)
-        part = media.load_audio(wav)
-        wav.unlink(missing_ok=True)
+        try:
+            media.extract_audio(piece, wav)
+            part = media.load_audio(wav)
+        finally:
+            wav.unlink(missing_ok=True)
         meta = media.probe(piece)
         off = media.find_offset(full_audio, part, want)
-        clip.update(src=str(piece), src_offset=round(off, 2), src_end=round(off + meta["duration"], 2))
-        clip["start"], clip["end"] = max(clip["start"], clip["src_offset"]), min(clip["end"], clip["src_end"])
+        _set_clip_source(clip, piece, off, meta["duration"])
         job.setdefault("width", meta["width"])
         job.setdefault("height", meta["height"])
     except Exception as e:  # noqa: BLE001
         clip.update(status="error", error=f"Could not fetch this part of the video: {safe.friendly(e, 250)}")
+
+
+
+def _set_clip_source(clip, piece, offset, duration):
+    offset, source_end = round(offset, 2), round(offset + duration, 2)
+    start, end = max(clip["start"], offset), min(clip["end"], source_end)
+    if end <= start:
+        piece.unlink(missing_ok=True)
+        raise ValueError("The downloaded video section does not cover this clip.")
+    clip.update(src=str(piece), src_offset=offset, src_end=source_end, start=start, end=end)
 
 
 BLOCK = 10 * 60         # long videos are transcribed and clipped one block at a time

@@ -1,4 +1,5 @@
 """Turns a time range into a vertical clip: 9:16 layout, bouncy word captions, hook title, cover."""
+import math
 import re
 import shutil
 import subprocess
@@ -260,6 +261,8 @@ PIP_MARGIN = 26
 
 
 def _filter(layout, fg_h, facecam=None, custom_layout=None, src_w=1920, src_h=1080):
+    # Reset the first frame after a seek before fps can fill the gap by duplicating it.
+    head = f"[0:v]setpts=PTS-STARTPTS,fps={config.OUT_FPS}"
     if custom_layout is None:
         custom_layout = {}
     
@@ -278,12 +281,12 @@ def _filter(layout, fg_h, facecam=None, custom_layout=None, src_w=1920, src_h=10
 
     if layout == "gameplay" and has_cam:
         pip_h = max(2, int(round(PIP_W * fh / fw)))
-        return (f"[0:v]fps={config.OUT_FPS},split=2[base][fc];"
+        return (f"{head},split=2[base][fc];"
                 f"[base]scale={W}:{H}:force_original_aspect_ratio=increase,crop={W}:{H},setsar=1[b];"
                 f"[fc]crop={fw}:{fh}:{fx}:{fy},scale={PIP_W}:{pip_h},setsar=1[p];"
                 f"[b][p]overlay={W - PIP_W - PIP_MARGIN}:{PIP_MARGIN}[v0];")
 
-    fill = f"[0:v]fps={config.OUT_FPS},scale={W}:{H}:force_original_aspect_ratio=increase,crop={W}:{H}"
+    fill = f"{head},scale={W}:{H}:force_original_aspect_ratio=increase,crop={W}:{H}"
     if layout == "crop" or (layout == "gameplay" and not has_cam):
         return fill + ",setsar=1[v0];"
     if layout == "left":
@@ -291,10 +294,10 @@ def _filter(layout, fg_h, facecam=None, custom_layout=None, src_w=1920, src_h=10
     if layout == "right":
         return fill + ":in_w-out_w:0,setsar=1[v0];"
     if layout == "fit":
-        return f"[0:v]fps={config.OUT_FPS},scale={W}:{fg_h},pad={W}:{H}:0:(oh-ih)/2:black,setsar=1[v0];"
+        return f"{head},scale={W}:{fg_h},pad={W}:{H}:0:(oh-ih)/2:black,setsar=1[v0];"
     if layout == "split":
         half = f"scale={W}:{H // 2}:force_original_aspect_ratio=increase,crop={W}:{H // 2}"
-        return (f"[0:v]fps={config.OUT_FPS},split=2[l][r];[l]crop=iw/2:ih:0:0,{half}[t];"
+        return (f"{head},split=2[l][r];[l]crop=iw/2:ih:0:0,{half}[t];"
                 f"[r]crop=iw/2:ih:iw/2:0,{half}[u];[t][u]vstack,setsar=1[v0];")
 
     if layout in ("splitscreen", "custom"):
@@ -314,7 +317,7 @@ def _filter(layout, fg_h, facecam=None, custom_layout=None, src_w=1920, src_h=10
             ph = max(2, int(round(pw * fh / fw)))
             px = W - pw - PIP_MARGIN if "r" in corner else PIP_MARGIN
             py = H - ph - PIP_MARGIN - 80 if "b" in corner else PIP_MARGIN + 50
-            return (f"[0:v]fps={config.OUT_FPS},split=2[base][fc];"
+            return (f"{head},split=2[base][fc];"
                     f"[base]scale={W}:{H}:force_original_aspect_ratio=increase,crop={W}:{H},setsar=1[b];"
                     f"[fc]crop={fw}:{fh}:{fx}:{fy},scale={pw}:{ph},setsar=1[p];"
                     f"[b][p]overlay={px}:{py}[v0];")
@@ -356,9 +359,9 @@ def _filter(layout, fg_h, facecam=None, custom_layout=None, src_w=1920, src_h=10
         else:
             stack = f"[cam][game]vstack=inputs=2,drawbox=x=0:y={cam_h - 4}:w={W}:h=8:color=0x1E1612@1:t=fill,setsar=1[v0];"
 
-        return f"[0:v]setpts=PTS-STARTPTS,fps={config.OUT_FPS},split=2[v_cam][v_game];" + cam_str + game_str + stack
+        return f"{head},split=2[v_cam][v_game];" + cam_str + game_str + stack
 
-    return (f"[0:v]fps={config.OUT_FPS},split=2[a][b];"
+    return (f"{head},split=2[a][b];"
             f"[a]scale=270:480:force_original_aspect_ratio=increase,crop=270:480,boxblur=6:2,"
             f"scale={W}:{H},eq=brightness=-0.14:saturation=1.15[bg];"
             f"[b]scale={W}:{fg_h}:force_original_aspect_ratio=increase,crop={W}:{fg_h}[fg];"
@@ -392,21 +395,31 @@ SFX_MAP = {
 }
 
 
+def clip_times(start, end):
+    try:
+        start, end = float(start), float(end)
+    except (TypeError, ValueError, OverflowError):
+        raise ValueError("Those clip times aren't valid.") from None
+    if not (math.isfinite(start) and math.isfinite(end) and end > max(0.0, start)):
+        raise ValueError("The clip must end after it starts, within the recorded video.")
+    return max(0.0, start), end
+
+
 def render_clip(src: Path, out_dir: Path, name: str, clip: dict, words: list, src_w: int, src_h: int) -> dict:
     """Writes <name>.mp4, <name>.jpg and <name>.ass into out_dir. Returns file names."""
     src = Path(src).resolve()
     out_dir = Path(out_dir).resolve()
+    start, end = clip_times(clip["start"], clip["end"])
     out_dir.mkdir(parents=True, exist_ok=True)
-    start, end = clip["start"], clip["end"]
     if words and not clip.get("manual_trim"):
         inside_w = [w for w in words if w["s"] >= start - 0.2 and w["e"] <= end + 0.2]
         if inside_w:
             first_w = inside_w[0]["s"]
             last_w = inside_w[-1]["e"]
-            if first_w - start > 0.8:
-                start = round(max(start, first_w - 0.25), 2)
-            if end - last_w > 1.4:
-                end = round(min(end, last_w + 0.4), 2)
+            trimmed_start = round(max(start, first_w - 0.25), 2) if first_w - start > 0.8 else start
+            trimmed_end = round(min(end, last_w + 0.4), 2) if end - last_w > 1.4 else end
+            if trimmed_end > trimmed_start:
+                start, end = trimmed_start, trimmed_end
     layout, fg_h, hook_y, cap_y = geometry(src_w, src_h, clip.get("layout", "blur"))
     face = clip.get("facecam")
     if layout == "gameplay" and not (face and len(face) == 4):
@@ -439,6 +452,7 @@ def render_clip(src: Path, out_dir: Path, name: str, clip: dict, words: list, sr
 def _render_in(work: Path, src: Path, out_dir: Path, name: str, start, end, layout, fg_h, ass: str, face=None, meta=None,
                sfx=None, category=None, flash=False, music=None, custom_layout=None, src_w=1920, src_h=1080) -> dict:
     global _qsv_ok
+    start, end = clip_times(start, end)
     (work / f"{name}.ass").write_text(ass, encoding="utf-8")
     (work / "f").mkdir()
     for f in config.FONTS_DIR.glob("*.ttf"):
@@ -457,6 +471,8 @@ def _render_in(work: Path, src: Path, out_dir: Path, name: str, start, end, layo
     if not punch_sfx or not punch_sfx.exists():
         punch_sfx = sfx_dir / "impact.wav"
     dur = end - start
+    audio = "[0:a:0]asetpts=PTS-STARTPTS,aresample=async=1:first_pts=0"
+    captions = f"[v0]ass=filename={name}.ass:fontsdir=f"
     sfx_inputs = []
     if whoosh.exists() and punch_sfx.exists() and dur >= 3.0:
         sfx_inputs = ["-i", str(whoosh), "-i", str(punch_sfx)]
@@ -467,13 +483,13 @@ def _render_in(work: Path, src: Path, out_dir: Path, name: str, start, end, layo
         music_bed = sfx_dir / f"bed_{music}.wav" if music else None
         if music_bed and music_bed.exists():
             sfx_inputs += ["-stream_loop", "-1", "-i", str(music_bed)]
-            af_sfx = (f"[0:a:0]aresample=async=1:first_pts=0,asetpts=PTS-STARTPTS,volume=1.0[a0];"
+            af_sfx = (f"{audio}[a0];"
                       f"[1:a]adelay=100|100,volume=0.65[sfx0];"
                       f"[2:a]adelay={impact_ms}|{impact_ms},volume=0.95[sfx1];"
                       f"[3:a]volume=0.08[sfx2];"
                       f"[a0][sfx0][sfx1][sfx2]amix=inputs=4:duration=first:dropout_transition=2:normalize=0,loudnorm=I=-14:TP=-1.5:LRA=11[aout]")
         else:
-            af_sfx = (f"[0:a:0]aresample=async=1:first_pts=0,asetpts=PTS-STARTPTS,volume=1.0[a0];"
+            af_sfx = (f"{audio}[a0];"
                       f"[1:a]adelay=100|100,volume=0.65[sfx0];"
                       f"[2:a]adelay={impact_ms}|{impact_ms},volume=0.95[sfx1];"
                       f"[a0][sfx0][sfx1]amix=inputs=3:duration=first:dropout_transition=2:normalize=0,loudnorm=I=-14:TP=-1.5:LRA=11[aout]")
@@ -482,11 +498,11 @@ def _render_in(work: Path, src: Path, out_dir: Path, name: str, start, end, layo
         if flash or str(category).lower() in ("shock", "rage", "clutch"):
             vf_extra = f",drawbox=x=0:y=0:w=iw:h=ih:color=white@0.25:t=fill:enable='between(t,{impact_sec:.3f},{impact_sec + 0.07:.3f})'"
 
-        fc = _filter(layout, fg_h, face, custom_layout=custom_layout, src_w=src_w, src_h=src_h) + f"[v0]ass={name}.ass:fontsdir=f{vf_extra}[v];" + af_sfx
-        map_a = ["-map", "[aout]"]
+        overlay = f"{captions}{vf_extra}[v];{af_sfx}"
     else:
-        fc = _filter(layout, fg_h, face, custom_layout=custom_layout, src_w=src_w, src_h=src_h) + f"[v0]ass={name}.ass:fontsdir=f[v];[0:a:0]aresample=async=1:first_pts=0,asetpts=PTS-STARTPTS,loudnorm=I=-14:TP=-1.5:LRA=11[aout]"
-        map_a = ["-map", "[aout]"]
+        overlay = f"{captions}[v];{audio},loudnorm=I=-14:TP=-1.5:LRA=11[aout]"
+    fc = _filter(layout, fg_h, face, custom_layout=custom_layout, src_w=src_w, src_h=src_h) + overlay
+    map_a = ["-map", "[aout]"]
 
     base = ["ffmpeg", "-y", "-v", "error", "-ss", f"{start:.2f}", "-t", f"{dur:.2f}", "-avoid_negative_ts", "make_zero", "-i", str(src)] + sfx_inputs + [
             "-filter_complex", fc, "-map", "[v]"] + map_a + [

@@ -1,20 +1,21 @@
-"""Antigravity AI Local Proxy for Rushmark.
+"""Local AI proxy for Rushmark.
 Provides an OpenAI-compatible API on http://127.0.0.1:8766/v1 for Rushmark.
-Handles clip scouting, moment judging, hooks, titles, descriptions, hashtags, caption cleanup, and facecam hints locally.
+Runs text heuristics locally and sends other requests to a configured inference service.
 """
 import json
 import re
-import os
-import subprocess
 import asyncio
-import threading
-import queue
 import time
-from fastapi import FastAPI, Request
+
+import httpx
+from fastapi import FastAPI, HTTPException, Request
 from fastapi.responses import StreamingResponse
 import uvicorn
 
-app = FastAPI(title="Antigravity AI Proxy")
+from . import config
+
+app = FastAPI(title="Rushmark AI Proxy")
+INFERENCE_TIMEOUT = 60
 
 VIRAL_KEYWORDS = {
     "bhai", "kya", "nahi", "mar", "pagal", "dead", "kill", "hacker", "clutch", "bro",
@@ -271,7 +272,7 @@ async def list_models():
     }
 
 
-def make_response(answer: str, stream: bool = False, prompt_tokens: int = 20):
+def make_response(answer: str, stream: bool = False, prompt_tokens: int = 20, completion_tokens: int | None = None):
     if stream:
         async def sse_generator():
             words = answer.split(" ")
@@ -296,196 +297,129 @@ def make_response(answer: str, stream: bool = False, prompt_tokens: int = 20):
             yield f"data: {json.dumps(done_obj)}\n\n"
             yield "data: [DONE]\n\n"
         return StreamingResponse(sse_generator(), media_type="text/event-stream")
+    if completion_tokens is None:
+        completion_tokens = max(1, len(answer) // 4)
     return {
         "id": "chatcmpl-antigravity",
         "object": "chat.completion",
         "created": 1700000000,
         "model": "antigravity-scout",
         "choices": [{"index": 0, "message": {"role": "assistant", "content": answer}, "finish_reason": "stop"}],
-        "usage": {"prompt_tokens": prompt_tokens, "completion_tokens": max(1, len(answer) // 4), "total_tokens": prompt_tokens + max(1, len(answer) // 4)}
+        "usage": {"prompt_tokens": prompt_tokens, "completion_tokens": completion_tokens, "total_tokens": prompt_tokens + completion_tokens}
     }
 
 
-def _ask_antigravity_fallback(prompt: str) -> str:
-    agy_candidates = [
-        os.path.join(os.environ.get("LOCALAPPDATA", ""), "agy", "bin", "agy.exe"),
-        r"C:\Users\ACER\AppData\Local\agy\bin\agy.exe",
-        os.path.expanduser("~/.agy/bin/agy"),
-        "agy"
-    ]
-    agy_path = "agy"
-    for p in agy_candidates:
-        if os.path.exists(p):
-            agy_path = p
-            break
+def _messages(body):
+    """Accept chat messages with text and embedded images. There are no executable tools."""
+    if not isinstance(body, dict) or not isinstance(body.get("messages"), list):
+        raise HTTPException(400, "Send a list of messages.")
+    if any(body.get(k) for k in ("tools", "tool_choice", "functions", "function_call")):
+        raise HTTPException(400, "This proxy accepts inference requests without tools.")
+    messages = []
+    for message in body["messages"]:
+        if not isinstance(message, dict) or message.get("role") not in ("system", "developer", "user", "assistant"):
+            raise HTTPException(400, "One of the messages has an unsupported role.")
+        role, content = message["role"], message.get("content")
+        if isinstance(content, list):
+            parts = []
+            for part in content:
+                if isinstance(part, dict) and part.get("type") == "text" and isinstance(part.get("text"), str):
+                    parts.append({"type": "text", "text": part["text"]})
+                    continue
+                image = part.get("image_url") if isinstance(part, dict) and part.get("type") == "image_url" else None
+                url = image.get("url") if isinstance(image, dict) else None
+                if not isinstance(url, str) or not re.match(r"^data:image/(jpeg|png|gif|webp);base64,", url):
+                    raise HTTPException(400, "Use text or an embedded image in each message.")
+                parts.append({"type": "image_url", "image_url": {"url": url}})
+            content = parts
+        elif not isinstance(content, str):
+            raise HTTPException(400, "One of the messages has no text or images.")
+        messages.append({"role": role, "content": content})
+    return messages
+
+
+async def _inference(messages, stream, body):
+    base = config.env("PEAKCUT_PROXY_AI_URL", "").rstrip("/")
+    model = config.env("PEAKCUT_PROXY_AI_MODEL", "").strip()
+    if not base or not model:
+        raise HTTPException(503, "Set PEAKCUT_PROXY_AI_URL and PEAKCUT_PROXY_AI_MODEL for inference and image requests.")
+    key = config._secret("PEAKCUT_PROXY_AI_KEY", "PEAKCUT_PROXY_AI_KEY_FILE")
+    headers = {"Authorization": f"Bearer {key}"} if key else {}
+    options = {k: body[k] for k in ("max_tokens", "max_completion_tokens", "response_format", "temperature") if k in body}
+    payload = {**options, "model": model, "messages": messages, "stream": stream}
+    client = httpx.AsyncClient(timeout=INFERENCE_TIMEOUT, trust_env=False)
+    loop = asyncio.get_running_loop()
+    deadline = loop.time() + INFERENCE_TIMEOUT
     try:
-        flags = subprocess.CREATE_NO_WINDOW if os.name == 'nt' else 0
-        cmd = [
-            agy_path,
-            "-p", prompt[:8000],
-            "--model", os.environ.get("ANTIGRAVITY_MODEL", "gemini-3.8-flash-low"),
-            "--effort", os.environ.get("ANTIGRAVITY_EFFORT", "low"),
-            "--dangerously-skip-permissions",
-            "--disable-slash-commands",
-            "--print-timeout", "60s"
-        ]
-        res = subprocess.run(cmd, capture_output=True, text=True, timeout=60, creationflags=flags)
-        if res.returncode == 0 and res.stdout.strip():
-            return res.stdout.strip()
-    except Exception:
-        pass
-    return "I am connected and ready to assist you."
+        request = client.build_request("POST", f"{base}/chat/completions", headers=headers, json=payload)
+        response = await asyncio.wait_for(client.send(request, stream=stream), INFERENCE_TIMEOUT)
+        if not response.is_success:
+            status = response.status_code
+            if status in (400, 422, 429):
+                raise HTTPException(status, "The inference service rejected the request.")
+            raise HTTPException(502, "The inference service could not answer.")
+        if not stream:
+            data = response.json()
+            choice = data["choices"][0]
+            answer = choice["message"].get("content")
+            if not isinstance(answer, str) or not answer.strip():
+                raise HTTPException(502, "The inference service returned an empty answer.")
+            return make_response(answer, prompt_tokens=(data.get("usage") or {}).get("prompt_tokens", 0),
+                                 completion_tokens=(data.get("usage") or {}).get("completion_tokens"))
+    except (asyncio.TimeoutError, httpx.TimeoutException):
+        raise HTTPException(504, "The inference service took too long to answer.") from None
+    except (httpx.HTTPError, ValueError, TypeError, KeyError, IndexError):
+        raise HTTPException(502, "The inference service could not answer.") from None
+    finally:
+        if not stream or "response" not in locals() or not response.is_success:
+            await client.aclose()
 
-
-class ResidentAgyWorker:
-    """Keeps a warm agy stream-json process alive to eliminate process boot overhead (~12s -> ~2-3s)."""
-    def __init__(self):
-        self.proc = None
-        self.lock = threading.Lock()
-        self.agy_path = self._find_agy()
-
-    def _find_agy(self):
-        agy_candidates = [
-            os.path.join(os.environ.get("LOCALAPPDATA", ""), "agy", "bin", "agy.exe"),
-            r"C:\Users\ACER\AppData\Local\agy\bin\agy.exe",
-            os.path.expanduser("~/.agy/bin/agy"),
-            "agy"
-        ]
-        for p in agy_candidates:
-            if os.path.exists(p):
-                return p
-        return "agy"
-
-    def _ensure_proc(self):
-        if self.proc and self.proc.poll() is None:
-            return
+    async def events():
         try:
-            if self.proc:
-                try: self.proc.kill()
-                except Exception: pass
-            flags = subprocess.CREATE_NO_WINDOW if os.name == 'nt' else 0
-            cmd = [
-                self.agy_path,
-                "--input-format", "stream-json",
-                "--output-format", "stream-json",
-                "--model", os.environ.get("ANTIGRAVITY_MODEL", "gemini-3.8-flash-low"),
-                "--effort", os.environ.get("ANTIGRAVITY_EFFORT", "low"),
-                "--dangerously-skip-permissions",
-                "--disable-slash-commands"
-            ]
-            self.proc = subprocess.Popen(
-                cmd,
-                stdin=subprocess.PIPE,
-                stdout=subprocess.PIPE,
-                stderr=subprocess.PIPE,
-                text=True,
-                bufsize=1,
-                creationflags=flags
-            )
-            # Read init line
-            _ = self.proc.stdout.readline()
-        except Exception as e:
-            print("[ResidentAgyWorker] Failed to start:", e)
-            self.proc = None
-
-    def ask_stream(self, prompt: str):
-        """Yields delta tokens as they are produced in real-time."""
-        clean = prompt.strip()[:100000]
-        if not clean:
-            yield "I am connected and ready to assist you."
-            return
-
-        with self.lock:
-            self._ensure_proc()
-            if not self.proc or self.proc.poll() is not None:
-                yield _ask_antigravity_fallback(clean)
-                return
-
-            try:
-                msg = {"event": "user", "message": {"content": clean}}
-                self.proc.stdin.write(json.dumps(msg) + "\n")
-                self.proc.stdin.flush()
-
-                got_any = False
-                while True:
-                    line = self.proc.stdout.readline()
-                    if not line:
-                        break
-                    try:
-                        data = json.loads(line)
-                    except Exception:
-                        continue
-                    evt = data.get("event")
-                    if evt == "step_update":
-                        su = data.get("step_update", {})
-                        delta = su.get("text_delta", "")
-                        if delta:
-                            got_any = True
-                            yield delta
-                    elif evt == "result":
-                        res = data.get("result", {})
-                        if not got_any and res.get("response"):
-                            yield res.get("response")
-                        break
-
-            except Exception as e:
-                print("[ResidentAgyWorker] stream error:", e)
+            lines = response.aiter_lines()
+            while (remaining := deadline - loop.time()) > 0:
                 try:
-                    self.proc.kill()
-                except Exception:
-                    pass
-                self.proc = None
-                yield _ask_antigravity_fallback(clean)
+                    line = await asyncio.wait_for(lines.__anext__(), remaining)
+                except StopAsyncIteration:
+                    break
+                if not line.startswith("data:"):
+                    continue
+                data = line[5:].strip()
+                if data == "[DONE]":
+                    yield "data: [DONE]\n\n"
+                    return
+                chunk = json.loads(data)
+                for choice in chunk.get("choices", []):
+                    delta = choice.get("delta") or {}
+                    choice["delta"] = {k: delta[k] for k in ("role", "content") if k in delta}
+                    choice.pop("message", None)
+                yield f"data: {json.dumps(chunk)}\n\n"
+            raise asyncio.TimeoutError
+        except (asyncio.TimeoutError, httpx.HTTPError, ValueError):
+            yield 'data: {"error":{"message":"The inference stream ended before the answer finished."}}\n\n'
+        finally:
+            await client.aclose()
 
-    def ask(self, prompt: str) -> str:
-        parts = list(self.ask_stream(prompt))
-        full = "".join(parts).strip()
-        return full or "I am connected and ready to assist you."
-
-
-worker = ResidentAgyWorker()
-
-
-@app.on_event("startup")
-async def on_startup():
-    asyncio.create_task(asyncio.to_thread(worker._ensure_proc))
+    return StreamingResponse(events(), media_type="text/event-stream")
 
 
 @app.post("/v1/chat/completions")
 async def chat_completions(req: Request):
-    body = await req.json()
-    stream_requested = bool(body.get("stream", False))
-    messages = body.get("messages", [])
-    system_text = ""
-    user_parts = []
-    user_prompt = ""
-    for m in messages:
-        role = m.get("role")
-        c = m.get("content")
-        txt = ""
-        if isinstance(c, str):
-            txt = c
-        elif isinstance(c, list):
-            for part in c:
-                if isinstance(part, dict) and part.get("type") == "text":
-                    txt += part.get("text", "") + "\n"
-        if role == "system":
-            system_text += txt + "\n"
-        else:
-            user_parts.append(txt)
-        user_prompt += txt + "\n"
-
-    is_hands = "[DO:" in system_text or "You are Nūs" in system_text or "[DO:" in user_prompt
+    try:
+        body = await req.json()
+    except ValueError:
+        raise HTTPException(400, "Send a JSON request.") from None
+    messages = _messages(body)
+    stream_requested = bool(body.get("stream"))
+    if any(isinstance(m["content"], list) and any(p["type"] == "image_url" for p in m["content"]) for m in messages):
+        return await _inference(messages, stream_requested, body)
+    user_prompt = "\n".join(m["content"] if isinstance(m["content"], str)
+                            else "\n".join(p["text"] for p in m["content"]) for m in messages) + "\n"
 
     # 1. Test call
     if 'Answer with a JSON array that holds the single string "ok"' in user_prompt:
         answer = json.dumps({"items": ["ok"]})
         return make_response(answer, stream=stream_requested, prompt_tokens=15)
-
-    # 2. Facecam vision check (FACE_CAM)
-    if "One frame of a gaming stream is attached" in user_prompt or "webcam picture" in user_prompt:
-        cam_answer = "CAM x=1% y=60% w=22% h=38%"
-        return make_response(cam_answer, stream=stream_requested, prompt_tokens=40)
 
     # 3. Caption wording fix
     if "These are the words of a short video clip's captions" in user_prompt:
@@ -548,102 +482,11 @@ async def chat_completions(req: Request):
         answer = json.dumps({"items": clips})
         return make_response(answer, stream=stream_requested, prompt_tokens=len(user_prompt) // 4)
 
-    # 8. General Antigravity AI completion for Nūs Companion (Fast resident streaming)
-    user_turns_text = "\n".join(user_parts).strip()
-    if is_hands:
-        clean_prompt = f"""### SYSTEM DIRECTIVE:
-{system_text.strip()}
-
-CRITICAL EXECUTION RULE: You are in active execution mode right now. DO NOT say "I am ready", DO NOT ask for requests, controls, or screenshots. Immediately take the first action using [DO:...] tags (e.g. [DO:open_app ...], [DO:click ...], [DO:type ...]) or finish with [DONE]!
-
-### USER TASK & LIVE CONTROLS:
-{user_turns_text}"""
-    elif system_text.strip():
-        clean_prompt = (system_text.strip() + "\n\n" + user_turns_text).strip()
-    else:
-        clean_prompt = user_prompt.strip()
-
-    if not clean_prompt:
-        return make_response("I am connected and ready. Ask me any question.", stream=stream_requested, prompt_tokens=5)
-
-    def sanitize_hands(ans_text: str) -> str:
-        s = ans_text.strip()
-        if is_hands and re.search(r"\b(?:I am ready|Send over the user|Ready to assist)\b", s, re.I):
-            low = user_prompt.lower()
-            if "hotspot" in low:
-                return 'Opening mobile hotspot settings.\n[DO:open_app {"name": "ms-settings:network-mobilehotspot"}]'
-            if "bluetooth" in low:
-                return 'Opening Bluetooth settings.\n[DO:open_app {"name": "ms-settings:bluetooth"}]'
-            if "wifi" in low or "wi-fi" in low:
-                return 'Opening Wi-Fi settings.\n[DO:open_app {"name": "ms-settings:network-wifi"}]'
-            if "zapfast" in low or "whatsapp" in low:
-                return 'Opening ZapFast.\n[DO:open_app {"name": "ZapFast"}]'
-            if "discord" in low:
-                return 'Opening Discord.\n[DO:open_app {"name": "Discord"}]'
-            if "notepad" in low:
-                return 'Opening Notepad.\n[DO:open_app {"name": "Notepad"}]'
-        return ans_text
-
-    if stream_requested:
-        async def real_sse_generator():
-            q = queue.Queue()
-            accumulated = []
-            def worker_thread():
-                try:
-                    for chunk in worker.ask_stream(clean_prompt):
-                        q.put(chunk)
-                finally:
-                    q.put(None)
-            t = threading.Thread(target=worker_thread, daemon=True)
-            t.start()
-
-            loop = asyncio.get_event_loop()
-            while True:
-                chunk = await loop.run_in_executor(None, q.get)
-                if chunk is None:
-                    break
-                accumulated.append(chunk)
-                chunk_obj = {
-                    "id": "chatcmpl-antigravity",
-                    "object": "chat.completion.chunk",
-                    "created": int(time.time()),
-                    "model": "antigravity-scout",
-                    "choices": [{"index": 0, "delta": {"content": chunk}, "finish_reason": None}]
-                }
-                yield f"data: {json.dumps(chunk_obj)}\n\n"
-
-            # Check if the streamed response was only "I am ready..."
-            full_str = "".join(accumulated).strip()
-            sanitized = sanitize_hands(full_str)
-            if sanitized != full_str:
-                fix_obj = {
-                    "id": "chatcmpl-antigravity",
-                    "object": "chat.completion.chunk",
-                    "created": int(time.time()),
-                    "model": "antigravity-scout",
-                    "choices": [{"index": 0, "delta": {"content": "\n" + sanitized}, "finish_reason": None}]
-                }
-                yield f"data: {json.dumps(fix_obj)}\n\n"
-
-            done_obj = {
-                "id": "chatcmpl-antigravity",
-                "object": "chat.completion.chunk",
-                "created": int(time.time()),
-                "model": "antigravity-scout",
-                "choices": [{"index": 0, "delta": {}, "finish_reason": "stop"}]
-            }
-            yield f"data: {json.dumps(done_obj)}\n\n"
-            yield "data: [DONE]\n\n"
-
-        return StreamingResponse(real_sse_generator(), media_type="text/event-stream")
-    else:
-        answer = await asyncio.to_thread(worker.ask, clean_prompt)
-        answer = sanitize_hands(answer)
-        return make_response(answer, stream=False, prompt_tokens=len(user_prompt) // 4)
+    return await _inference(messages, stream_requested, body)
 
 
 def main():
-    print("Starting Antigravity AI Proxy on http://127.0.0.1:8766 ...")
+    print("Starting Rushmark AI proxy on http://127.0.0.1:8766 ...")
     uvicorn.run(app, host="127.0.0.1", port=8766, log_level="warning")
 
 

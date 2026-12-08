@@ -19,6 +19,7 @@ DEFAULTS = {"name": "", "channel": "", "style": "bounce", "layout": "blur", "cap
             "plan": "free", "decide_mode": "both", "must_clip_min": 0, "min_gap_min": 2,
             "game": "", "hook_text": "", "description_text": "",
             "trigger_words": "clip that, clip it",
+            "live_review": False, "live_review_min": 10, "live_review_focus": "",
             "autopost": False, "accounts": [], "post_min_score": 75, "post_gap_min": 45, "daily_cap": 6,
             "privacy": "public", "post_footer": "", "rate_per_1k": 0.0, "channels": {},
             "lang": "en",
@@ -58,7 +59,7 @@ def _fix(c: dict) -> dict:
     if c.get("channel") not in ch.values():
         c["channel"] = next((ch[k] for k in PLATFORMS if k in ch), "")
     return c
-NUMERIC = {"min_len": (5, 120), "max_len": (10, 180), "max_clips": (1, 20), "min_score": (0, 100), "buffer_min": (5, 120), "live_per_hour": (1, 60), "ai_every_min": (1, 30), "auto_jump_pct": (20, 300), "must_clip_min": (0, 240), "min_gap_min": (0, 60),
+NUMERIC = {"live_review_min": (10, 15), "min_len": (5, 120), "max_len": (10, 180), "max_clips": (1, 20), "min_score": (0, 100), "buffer_min": (5, 120), "live_per_hour": (1, 60), "ai_every_min": (1, 30), "auto_jump_pct": (20, 300), "must_clip_min": (0, 240), "min_gap_min": (0, 60),
            "post_min_score": (0, 100), "post_gap_min": (5, 1440), "daily_cap": (1, 50)}
 
 
@@ -82,7 +83,13 @@ def _clean(data: dict) -> dict:
         v = data[k]
         if k in NUMERIC:
             lo, hi = NUMERIC[k]
-            v = max(lo, min(hi, int(float(v))))
+            try:
+                v = max(lo, min(hi, int(float(v))))
+            except (TypeError, ValueError, OverflowError):
+                raise ValueError("That setting isn't a number.") from None
+        elif k == "live_review":
+            if not isinstance(v, bool):
+                raise ValueError("Choose whether to turn buffered quality review on or off.")
         elif k in ("auto_watch", "autopost", "ai_only_on_spike"):
             v = bool(v)
         elif k == "channels":
@@ -207,6 +214,8 @@ def update(cid, data: dict) -> dict:
         c["channel"] = ""  # the recording channel was removed: fall back to another one
     if "channel" in new and new["channel"] and "channels" not in new:
         new["channels"] = {**c["channels"], platform_key(new["channel"]): new["channel"]}
+    if new.get("custom_layout"):
+        new["custom_layout"] = {**(c.get("custom_layout") or {}), **new["custom_layout"]}
     c.update(new)
     _fix(c)
     if c["min_len"] >= c["max_len"]:

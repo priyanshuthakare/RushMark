@@ -2194,13 +2194,13 @@ function liveHtml(j) {
         <button class="btn" data-act="clipnow" data-j="${j.id}" data-s="60">Last 60s</button>
         <button class="btn danger" data-act="stoplive" data-j="${j.id}">${ic("stop")}Stop</button></div></div>
     <div class="stats"><div class="stat"><b>${fmt(L.elapsed)}</b><span>Recorded</span></div><div class="stat"><b>${Math.round(L.buffer_sec / 60)} min</b><span>Kept in buffer</span></div>
-      <div class="stat">${everyPick(j.creator, L.every_min ?? 3)}<span>${L.every_min === 0 ? (L.auto?.warming ? "AI checks: learning the stream" : L.auto?.waiting ? "AI checks: jump spotted, checking soon" : `AI checks on jumps · ${L.auto?.spikes || 0} so far`) : "AI checks every"}</span></div>
+      <div class="stat">${L.review_min ? `<b>${L.review_min} min</b>` : everyPick(j.creator, L.every_min ?? 3)}<span>${L.review_min ? "Quality review every" : L.every_min === 0 ? (L.auto?.warming ? "AI checks: learning the stream" : L.auto?.waiting ? "AI checks: jump spotted, checking soon" : `AI checks on jumps · ${L.auto?.spikes || 0} so far`) : "AI checks every"}</span></div>
       <div class="stat"><b>${L.checks}</b><span>AI calls${L.skipped ? ` · ${L.skipped} skipped` : ""}${L.rejected ? ` · ${L.rejected} turned down` : ""}</span></div><div class="stat"><b>${j.clips.length}</b><span>Clips so far</span></div>
       ${L.pending_clips ? `<div class="stat"><b>${L.pending_clips}</b><span>Hand clip being prepared</span></div>` : ""}</div>
     <div class="meters">
       <div class="meter"><h4>Loudness, last minute</h4>${spark(L.level, "", -55, -8)}</div>
       ${L.chat ? `<div class="meter"><h4>Chat messages per second</h4>${spark(L.chat, "chat", 0, Math.max(4, ...L.chat))}</div>` : ""}
-      <div class="meter"><h4>Latest AI decisions</h4><div class="said" style="justify-content:flex-start;color:var(--text)">${(L.verdicts || []).length ? L.verdicts.slice(0, 4).map(v => `<div>${fmt(v.t)} · ${v.transcript != null ? "words " + v.transcript : ""}${v.reaction != null ? " · reaction " + v.reaction : ""} · <span class="sub">${esc(v.result)}</span></div>`).join("") : "<div class='sub'>First check soon…</div>"}</div></div>
+      <div class="meter"><h4>Latest AI decisions</h4><div class="said" style="justify-content:flex-start;color:var(--text)">${(L.verdicts || []).length ? L.verdicts.slice(0, 4).map(v => `<div>${fmt(v.t)} · ${v.transcript != null ? (v.trigger === "Buffered review" ? "score " : "words ") + v.transcript : ""}${v.reaction != null ? " · reaction " + v.reaction : ""} · <span class="sub">${esc(v.result)}</span></div>`).join("") : ("<div class='sub'>" + (L.review_min ? "First review after " + L.review_min + " minutes of stream." : "First check soon…") + "</div>")}</div></div>
       <div class="meter"><h4>What was just said</h4><div class="said">${L.lines.length ? L.lines.map(t => `<div>${esc(t)}</div>`).join("") : "<div>Listening…</div>"}</div></div>
     </div>${j.error ? `<div class="err">${esc(j.error)}</div>` : ""}</div>
     ${j.clips.length ? `<div class="grid" style="margin-bottom:28px">${[...j.clips].reverse().map(c => clipHtml(j, c)).join("")}</div>` : ""}`;
@@ -2323,16 +2323,21 @@ function drawCreatorForm() {
       <div class="chans">${channelRows(c)}</div>
       <div class="fields" style="margin-top:14px"><label class="sw span"><input type="checkbox" data-k="auto_watch" ${c.auto_watch ? "checked" : ""}><span>Record automatically when they go live<small>Checks straight away, then every two minutes.</small></span></label>
         <label class="f">Language they speak<select data-k="lang">${opts(Object.fromEntries(Object.keys(speechLangs()).map(k => [k, langName(k)])), c.lang || "en")}</select><small class="sub" style="font-weight:400">Used for live recordings and as the choice for their videos.${(c.lang && c.lang !== "en" && speechLangs()[c.lang]?.state !== "ready") ? " Its speech model isn't added yet: see Settings → Speech models." : ""}</small></label></div></div>
-    <div class="card"><h2>How the AI decides</h2><p class="help">Two separate AI checks. The words judge reads only what was said. The reaction judge sees only how loud the streamer got and how busy chat was, never the words.</p>
+    <div class="card"><h2>How the AI decides</h2><p class="help">In standard mode, one AI judge reads the transcript and another checks loudness and chat.</p>
       <div class="fields">
         <label class="f">Check the live stream every<select data-k="ai_every_min">${opts({1:"1 minute", 2:"2 minutes", 3:"3 minutes", 5:"5 minutes", 10:"10 minutes"}, c.ai_every_min || 3)}</select><small class="sub" id="costhint" style="font-weight:400">${costHint(c.ai_every_min)}</small></label>
-        <p class="help span" style="margin:0">On top of that, the AI always looks straight away when the stream suddenly gets louder or chat gets busier, and when someone says "clip" or "clip it".</p>
+        <p class="help span" style="margin:0">In standard mode, jumps in loudness or chat and phrases like "clip it" can also trigger a check.</p>
         <label class="f">Most live clips per hour<input data-k="live_per_hour" type="number" min="1" max="60" value="${c.live_per_hour}"></label>
         <label class="f">Make a clip when<select data-k="decide_mode">${opts({both:"Both judges say yes", either:"Both say yes, or the words judge is very sure (90+)"}, c.decide_mode)}</select></label>
         <label class="f">Words judge must score at least<input data-k="min_score" type="number" min="0" max="100" value="${c.min_score}"></label>
         <label class="f">Make sure there's a live clip at least every<select data-k="must_clip_min">${opts({0:"Off", 15:"15 minutes", 30:"30 minutes", 60:"1 hour", 120:"2 hours"}, c.must_clip_min)}</select></label>
         <label class="f">Minimum gap between live clips (minutes)<input data-k="min_gap_min" type="number" min="0" max="60" value="${c.min_gap_min}"></label>
         <label class="f span">Always clip the last 30 seconds when someone says<input data-k="trigger_words" value="${esc(c.trigger_words)}" placeholder="clip that, clip it"><small class="sub" style="font-weight:400">Separate phrases with commas. Matched on the transcript, so it needs no AI call.</small></label>
+      </div></div>
+    <div class="card"><h2>Buffered quality review</h2><div class="fields">
+        <label class="sw span"><input type="checkbox" data-k="live_review" ${c.live_review ? "checked" : ""}><span>Review batches before clipping<small>Up to one clip per batch, after two checks using pictures and speech. Replaces standard automatic triggers. Manual clip buttons are available. Requires a vision model and sends stream frames to your AI provider.</small></span></label>
+        <label class="f">Review every<select data-k="live_review_min">${opts({10:"10 minutes", 11:"11 minutes", 12:"12 minutes", 13:"13 minutes", 14:"14 minutes", 15:"15 minutes"}, c.live_review_min || 10)}</select></label>
+        <label class="f">What the review should look for<input data-k="live_review_focus" maxlength="300" value="${esc(c.live_review_focus || "")}" placeholder="Any strong moment"></label>
       </div></div>
     <div class="card"><h2>Clips & Layout</h2><p class="help">How this creator's clips look and where the facecam is located.</p>
       <div class="fields"><label class="sw span"><input type="checkbox" data-k="captions" data-caption-toggle ${c.captions === false ? "" : "checked"}>Generate captions</label>
@@ -3905,15 +3910,16 @@ document.addEventListener("click", async e => {
       if (v === "tl") LS.facecam = [Math.round(W * 0.01), Math.round(H * 0.01), Math.round(W * 0.24), Math.round(H * 0.44)];
       if (v === "tr") LS.facecam = [Math.round(W * 0.75), Math.round(H * 0.01), Math.round(W * 0.24), Math.round(H * 0.44)];
       if (v === "auto") {
-        toast("Scanning frame for webcam…");
+        toast("Looking for a webcam…");
         try {
           const url = LS.mode === "clip" ? `/api/jobs/${LS.jid}/clips/${LS.cid}/detect-facecam` : `/api/creators/${LS.creatorId}/detect-facecam`;
           const res = await api(url);
-          if (res && res.box) {
-            LS.facecam = res.box;
-            toast(`Webcam detected at ${res.corner || 'corner'}!`, "ok");
+          if (res?.ok && res.box) {
+            const sx = LS.videoW / res.videoW, sy = LS.videoH / res.videoH;
+            LS.facecam = res.box.map((n, i) => Math.round(n * (i % 2 === 0 ? sx : sy)));
+            toast("Webcam crop suggested", "ok");
           } else {
-            toast("Webcam corner estimated", "ok");
+            toast("No webcam found. Adjust the crop by hand.");
           }
         } catch (err) {
           toast("Detection failed, kept current", "bad");
